@@ -11,10 +11,10 @@ runs-on: ubuntu-latest
 uses: actions/checkout@v4
 ​- name: Pack Native PRoot Binary into jniLibs (Android 16 W^X Safe)
 run: |
-mkdir -p app/src/main/jniLibs/arm64-v8a
-curl -fL "https://skirsten.github.io/proot-portable-android-binaries/aarch64/proot" -o app/src/main/jniLibs/arm64-v8a/libproot.so
-chmod +x app/src/main/jniLibs/arm64-v8a/libproot.so
-file app/src/main/jniLibs/arm64-v8a/libproot.so
+ mkdir -p app/src/main/jniLibs/arm64-v8a
+ curl -fL "https://skirsten.github.io/proot-portable-android-binaries/aarch64/proot" -o app/src/main/jniLibs/arm64-v8a/libproot.so
+ chmod +x app/src/main/jniLibs/arm64-v8a/libproot.so
+ file app/src/main/jniLibs/arm64-v8a/libproot.so
 ​- name: Set up JDK 17
 uses: actions/setup-java@v4
 with:
@@ -29,12 +29,12 @@ gradle-version: '8.7'
 cache-disabled: true
 ​- name: Verify Build Environment
 run: |
-java -version
-gradle --version
-echo "===== PROJECT FILES ="
-ls -la
-echo "= GRADLE FILES ====="
-find . -maxdepth 3 ( -name "build.gradle" -o -name "build.gradle.kts" -o -name "settings.gradle" -o -name "settings.gradle.kts" )
+ java -version
+ gradle --version
+ echo "===== PROJECT FILES ="
+ ls -la
+ echo "= GRADLE FILES ====="
+ find . -maxdepth 3 ( -name "build.gradle" -o -name "build.gradle.kts" -o -name "settings.gradle" -o -name "settings.gradle.kts" )
 ​- name: Build OmniCode AI Debug APK
 run: |
 gradle assembleDebug --no-daemon --stacktrace
