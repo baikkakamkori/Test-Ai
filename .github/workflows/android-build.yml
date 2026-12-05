@@ -35,8 +35,13 @@ jobs:
           gradle-version: '8.7'
           cache-disabled: true
 
-      - name: Verify Build Environment
+      - name: Configure Gradle Heap & Verify Build Environment
         run: |
+          cat << 'EOF' > gradle.properties
+          android.useAndroidX=true
+          android.enableJetifier=true
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          EOF
           java -version
           gradle --version
           echo "===== PROJECT FILES ====="
@@ -46,7 +51,7 @@ jobs:
 
       - name: Build OmniCode AI Debug APK
         run: |
-          gradle assembleDebug --no-daemon --stacktrace --info
+          gradle assembleDebug --no-daemon --stacktrace
 
       - name: Upload OmniCode AI APK
         if: success()
