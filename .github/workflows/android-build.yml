@@ -29,16 +29,29 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Setup Gradle
+      - name: Setup Gradle (Cache Disabled)
         uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.7'
+          cache-disabled: true
+
+      - name: Verify Build Environment
+        run: |
+          java -version
+          gradle --version
+          echo "===== PROJECT FILES ====="
+          ls -la
+          echo "===== GRADLE FILES ====="
+          find . -maxdepth 3 \( -name "build.gradle" -o -name "build.gradle.kts" -o -name "settings.gradle" -o -name "settings.gradle.kts" \)
 
       - name: Build OmniCode AI Debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: |
+          gradle assembleDebug --no-daemon --stacktrace --info
 
       - name: Upload OmniCode AI APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: OmniCode-AI-Android16-APK
           path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
