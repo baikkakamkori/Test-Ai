@@ -1,5 +1,5 @@
-package com.omnicode.ai.runtime
-
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
 import kotlinx.coroutines.*
@@ -525,5 +525,20 @@ class LinuxRuntimeManager(private val context: Context) {
     private fun appendLog(msg: String) {
         val updated = (_terminalLogs.value + "\n" + msg).takeLast(20000)
         _terminalLogs.value = updated
+    }
+
+    /**
+     * Copies the full terminal log text to the Android clipboard so logs can be pasted easily.
+     */
+    fun copyTerminalLogsToClipboard(): Boolean {
+        return try {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clip = ClipData.newPlainText("OmniCode Terminal Logs", _terminalLogs.value)
+            clipboard?.setPrimaryClip(clip)
+            true
+        } catch (e: Exception) {
+            appendLog("[Clipboard Error] ${e.message}")
+            false
+        }
     }
 }
