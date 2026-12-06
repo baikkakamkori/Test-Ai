@@ -149,11 +149,15 @@ jobs:
           ls -la
           echo "===== GRADLE FILES ====="
           find . -maxdepth 3 \( -name "build.gradle" -o -name "build.gradle.kts" -o -name "settings.gradle" -o -name "settings.gradle.kts" \)
-
       - name: Build OmniCode AI Debug APK
         run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          else
+            gradle assembleDebug --no-daemon --stacktrace
+          fi
+
 
       - name: Upload OmniCode AI APK
         if: success()
