@@ -1,3 +1,5 @@
+package com.omnicode.ai.runtime
+
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -76,6 +78,16 @@ class LinuxRuntimeManager(private val context: Context) {
     }
 
     /**
+     * Launches installFullLinuxStack() inside runtimeScope so screen navigation does not cancel it.
+     */
+    fun launchInstallInBackground(onFinished: ((Boolean) -> Unit)? = null) {
+        runtimeScope.launch {
+            val ok = installFullLinuxStack()
+            onFinished?.invoke(ok)
+        }
+    }
+
+    /**
      * Downloads Ubuntu ARM64 RootFS if missing, extracts safely, verifies PRoot execution,
      * and installs Node.js, Git, OmniRoute, and OpenCode.
      */
@@ -86,7 +98,6 @@ class LinuxRuntimeManager(private val context: Context) {
                 return@withContext false
             }
 
-            // Ensure proot binary is executable if possible
             try {
                 if (!prootBinary.canExecute()) {
                     prootBinary.setExecutable(true, false)
