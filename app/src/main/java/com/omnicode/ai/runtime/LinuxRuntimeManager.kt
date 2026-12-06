@@ -25,7 +25,6 @@ data class CommandResult(
 
 class LinuxRuntimeManager(private val context: Context) {
 
-    // Dedicated long-lived scope so UI screen transitions do not cancel installations
     private val runtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val baseDir = File(context.filesDir, "omnicode_env")
@@ -33,11 +32,11 @@ class LinuxRuntimeManager(private val context: Context) {
     private val rootfsDir = File(baseDir, "ubuntu-rootfs")
     val workspaceDir = File(context.filesDir, "workspace")
 
-    // Native libraries packed inside APK jniLibs/arm64-v8a/
     private val nativeLibDir = File(context.applicationInfo.nativeLibraryDir)
     private val prootBinary = File(nativeLibDir, "libproot.so")
     private val prootLoader = File(nativeLibDir, "libproot-loader.so")
     private val prootLoader32 = File(nativeLibDir, "libproot-loader32.so")
+    private val libTalloc2 = File(nativeLibDir, "libtalloc.so.2")
 
     private var omniRouteProcess: Process? = null
     private var openCodeProcess: Process? = null
@@ -76,15 +75,13 @@ class LinuxRuntimeManager(private val context: Context) {
             _isUbuntuReady.value = File(rootfsDir, ".stack_verified_v4").exists()
             appendLog("[Native PRoot] Path: ${prootBinary.absolutePath} (Exists: ${prootBinary.exists()}, Exec: ${prootBinary.canExecute()})")
             appendLog("[Native Loader] Path: ${prootLoader.absolutePath} (Exists: ${prootLoader.exists()}, Exec: ${prootLoader.canExecute()})")
+            appendLog("[Native talloc.so.2] Path: ${libTalloc2.absolutePath} (Exists: ${libTalloc2.exists()})")
             appendLog("[Android SDK] API ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
         } catch (e: Exception) {
             appendLog("[Init Error] ${e.message}")
         }
     }
 
-    /**
-     * Launches installFullLinuxStack() inside runtimeScope so screen navigation does not cancel it.
-     */
     fun launchInstallInBackground(onFinished: ((Boolean) -> Unit)? = null) {
         if (isInstalling) {
             appendLog("[Info] Installation already in progress...")
@@ -96,10 +93,6 @@ class LinuxRuntimeManager(private val context: Context) {
         }
     }
 
-    /**
-     * Runs installation inside NonCancellable context so even if called from a Compose coroutineScope,
-     * navigating away to the Runtime Terminal tab will NOT cancel the setup.
-     */
     suspend fun installFullLinuxStack(): Boolean = withContext(Dispatchers.IO + NonCancellable) {
         if (isInstalling) return@withContext false
         isInstalling = true
@@ -112,8 +105,11 @@ class LinuxRuntimeManager(private val context: Context) {
                 updateStatus("FATAL: libproot-loader.so missing in nativeLibraryDir! Rebuild APK with updated workflow.")
                 return@withContext false
             }
+            if (!libTalloc2.exists()) {
+                updateStatus("FATAL: libtalloc.so.2 missing in nativeLibraryDir! Rebuild APK with updated workflow.")
+                return@withContext false
+            }
 
-            // Step 1: Download & Extract Ubuntu 24.04 ARM64 RootFS
             val rootfsMarker = File(rootfsDir, ".rootfs_ok_v4")
             if (!rootfsMarker.exists()) {
                 if (rootfsDir.exists()) {
@@ -148,7 +144,6 @@ class LinuxRuntimeManager(private val context: Context) {
                 appendLog("[Ubuntu] RootFS extracted & configured.")
             }
 
-            // Step 2: Verify Termux PRoot + PROOT_LOADER execution inside rootfs
             updateStatus("Verifying PRoot + Loader inside Ubuntu RootFS...")
             val probe = executeInUbuntu("uname -a && echo PROOT_ALIVE", forceRootfs = true)
             if (!probe.isSuccess || !probe.output.contains("PROOT_ALIVE")) {
@@ -156,7 +151,6 @@ class LinuxRuntimeManager(private val context: Context) {
                 return@withContext false
             }
 
-            // Step 3: Install Node.js, Git, OmniRoute & OpenCode
             updateStatus("Installing Node.js 22, Git, OmniRoute & OpenCode (Verified Mode)...")
             val setupScript = """
                 set -e
@@ -407,11 +401,6 @@ class LinuxRuntimeManager(private val context: Context) {
         )
     }
 
-    /**
-     * Critical Android 10-16 W^X bypass:
-     * Points PROOT_LOADER to libproot-loader.so inside read-only nativeLibraryDir
-     * and LD_LIBRARY_PATH to nativeLibraryDir so libtalloc.so & libandroid-shmem.so load cleanly.
-     */
     private fun setupProotEnv(pb: ProcessBuilder, extraEnv: Map<String, String> = emptyMap()) {
         val env = pb.environment()
         env.remove("LD_PRELOAD")
