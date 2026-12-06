@@ -3,7 +3,6 @@ name: Build OmniCode AI APK
 on:
   push:
     branches: [ "main", "master" ]
-
   workflow_dispatch:
 
 jobs:
@@ -17,7 +16,6 @@ jobs:
       - name: Pack Termux PRoot & Loader into jniLibs (Android 16 W^X Safe)
         run: |
           sudo apt-get update -y
-
           sudo apt-get install -y binutils patchelf zstd tar python3
 
           python3 - << 'EOF'
@@ -37,19 +35,14 @@ jobs:
                   return resp.read()
 
           base = None
-
           idx = ""
 
           for m in mirrors:
               try:
                   print("Trying mirror:", m)
-
                   idx = fetch_bytes(m + "/dists/stable/main/binary-aarch64/Packages").decode("utf-8", "ignore")
-
                   base = m
-
                   break
-
               except Exception as e:
                   print("Mirror failed:", m, e)
 
@@ -66,24 +59,17 @@ jobs:
               raise RuntimeError("Package not found: " + name)
 
           work = "/tmp/proot_work"
-
           ext = os.path.join(work, "extracted")
-
           jni = "app/src/main/jniLibs/arm64-v8a"
 
           shutil.rmtree(work, ignore_errors=True)
-
           os.makedirs(ext, exist_ok=True)
-
           os.makedirs(jni, exist_ok=True)
 
           for pkg in ["proot", "libtalloc", "libandroid-shmem"]:
               rel = find_pkg(pkg)
-
               deb = os.path.join(work, pkg + ".deb")
-
               print("Downloading:", rel)
-
               with open(deb, "wb") as f:
                   f.write(fetch_bytes(base + "/" + rel))
 
@@ -94,7 +80,6 @@ jobs:
                       subprocess.run(["tar", "--use-compress-program=unzstd", "-xf", data_tar, "-C", ext], check=True)
                   else:
                       subprocess.run(["tar", "-xf", data_tar, "-C", ext], check=True)
-
                   os.remove(data_tar)
 
               for f in glob.glob(os.path.join(work, "control.tar*")) + [os.path.join(work, "debian-binary")]:
@@ -116,18 +101,19 @@ jobs:
                       shutil.copy2(src, os.path.join(jni, targets[fn]))
                   elif fn.startswith("libtalloc.so"):
                       shutil.copy2(src, os.path.join(jni, "libtalloc.so"))
+                      shutil.copy2(src, os.path.join(jni, "libtalloc.so.2"))
                   elif fn.startswith("libandroid-shmem.so"):
                       shutil.copy2(src, os.path.join(jni, "libandroid-shmem.so"))
 
-          if not os.path.exists(os.path.join(jni, "libproot-loader.so")):
-              raise RuntimeError(f"libproot-loader.so missing! Packed: {os.listdir(jni)}")
+          for req_so in ["libproot.so", "libproot-loader.so", "libtalloc.so.2"]:
+              if not os.path.exists(os.path.join(jni, req_so)):
+                  raise RuntimeError(f"{req_so} missing! Packed: {os.listdir(jni)}")
 
-          for so in glob.glob(os.path.join(jni, "*.so")):
-              subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", so], check=False)
-
-              os.chmod(so, 0o755)
-
-              print("Packed:", so, os.path.getsize(so))
+          for so in glob.glob(os.path.join(jni, "*.so*")):
+              if os.path.isfile(so):
+                  subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", so], check=False)
+                  os.chmod(so, 0o755)
+                  print("Packed:", so, os.path.getsize(so))
 
           EOF
 
@@ -143,7 +129,6 @@ jobs:
       - name: Install Android SDK 34 Platform & Build Tools
         run: |
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
-
           sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Setup Gradle 8.7
@@ -155,7 +140,6 @@ jobs:
       - name: Build OmniCode AI Debug APK
         run: |
           gradle --version
-
           gradle assembleDebug --no-daemon
 
       - name: Upload OmniCode AI APK
