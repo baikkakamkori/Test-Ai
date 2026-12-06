@@ -73,7 +73,7 @@ class LinuxRuntimeManager(private val context: Context) {
             if (!rootfsMarker.exists()) {
                 updateStatus("Downloading Ubuntu 24.04 ARM64 RootFS...")
                 val rootfsTar = File(tmpDir, "ubuntu-base.tar.gz")
-                val ubuntuUrl = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.1-base-arm64.tar.gz"
+                val ubuntuUrl = "https://cdimage.ubuntu.com/ubuntu-base/noble/daily/current/noble-base-arm64.tar.gz"
                 downloadFile(ubuntuUrl, rootfsTar)
 
                 updateStatus("Extracting Ubuntu RootFS...")
