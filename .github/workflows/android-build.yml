@@ -16,82 +16,82 @@ jobs:
 
       - name: Pack Termux Android 16 PRoot + Dependencies into jniLibs
         run: |
-          set -euo pipefail
-
           sudo apt-get update -y
 
-          sudo apt-get install -y binutils patchelf zstd tar curl grep coreutils
+          sudo apt-get install -y binutils patchelf zstd tar python3
 
-          TERMUX_REPO="https://packages.termux.dev/apt/termux-main"
-          TMP_DEB="/tmp/termux-debs"
+          python3 - << 'EOF'
+          import os, re, glob, shutil, subprocess, urllib.request
 
-          rm -rf "$TMP_DEB"
+          repo = "https://packages.termux.dev/apt/termux-main"
 
-          mkdir -p "$TMP_DEB/extract" app/src/main/jniLibs/arm64-v8a
+          tmp = "/tmp/termux-debs"
 
-          curl -fsSL "${TERMUX_REPO}/dists/stable/main/binary-aarch64/Packages" -o "$TMP_DEB/Packages"
+          ext = os.path.join(tmp, "extract")
 
-          PROOT_DEB=(grep -E '^Filename: pool/main/p/proot/proot_[0-9].*_aarch64\.deb' "TMP_DEB/Packages" | head -n 1 | cut -d' ' -f2)
+          jni = "app/src/main/jniLibs/arm64-v8a"
 
-          TALLOC_DEB=(grep -E '^Filename: pool/main/libt/libtalloc/libtalloc_[0-9].**aarch64.deb$' "****TMP_DEB/Packages" | head -n 1 | cut -d' ' -f2)**
+          shutil.rmtree(tmp, ignore_errors=True)
 
-          **SHMEM_DEB=****(grep -E '^Filename: pool/main/liba/libandroid-shmem/libandroid-shmem***[0-9].*_aarch64.deb$' "$TMP_DEB/Packages" | head -n 1 | cut -d' ' -f2)
+          os.makedirs(ext, exist_ok=True)
 
-          echo "PROOT_DEB=$PROOT_DEB"
+          os.makedirs(jni, exist_ok=True)
 
-          echo "TALLOC_DEB=$TALLOC_DEB"
+          pkg_url = repo + "/dists/stable/main/binary-aarch64/Packages"
 
-          echo "SHMEM_DEB=$SHMEM_DEB"
+          pkgs = urllib.request.urlopen(pkg_url).read().decode("utf-8", errors="ignore")
 
-          for deb_rel in "$PROOT_DEB" "$TALLOC_DEB" "$SHMEM_DEB"; do
+          patterns = [
+              r"^Filename:\s*(pool/main/p/proot/proot_[0-9][^\s]*_aarch64.deb)$",
+              r"^Filename:\s*(pool/main/libt/libtalloc/libtalloc_[0-9][^\s]*_aarch64.deb)$",
+              r"^Filename:\s*(pool/main/liba/libandroid-shmem/libandroid-shmem_[0-9][^\s]*_aarch64.deb)$",
+          ]
 
-            [ -n "deb_rel" ] || { echo "Missing deb package"; exit 1; }
+          for pat in patterns:
+              m = re.search(pat, pkgs, re.MULTILINE)
+              if not m:
+                  raise RuntimeError(f"Package not found for pattern: {pat}")
 
-            local_deb="$TMP_DEB/$(basename "$deb_rel")"
+              rel = m.group(1)
 
-            curl -fsSL "${TERMUX_REPO}/{deb_rel}" -o "$local_deb"
+              print("Downloading:", rel)
 
-            ar -x "$local_deb" --output="TMP_DEB/extract"
+              deb_path = os.path.join(tmp, os.path.basename(rel))
 
-            data_tar=(ls "$TMP_DEB/extract"/data.tar.* | head -n 1)
+              urllib.request.urlretrieve(repo + "/" + rel, deb_path)
 
-            tar -xf "$data_tar" -C "$TMP_DEB/extract"
+              subprocess.run(["ar", "-x", deb_path], cwd=ext, check=True)
 
-            rm -f "$TMP_DEB/extract"/data.tar.* "$TMP_DEB/extract"/control.tar.* "$TMP_DEB/extract"/debian-binary 2>/dev/null || true
+              data_files = glob.glob(os.path.join(ext, "data.tar.*"))
 
-          done
+              subprocess.run(["tar", "-xf", data_files[0], "-C", ext], check=True)
 
-          PROOT_BIN=$(find "TMP_DEB/extract" -name "proot" -type f | head -n 1)
+              for f in glob.glob(os.path.join(ext, "*.tar.*")) + glob.glob(os.path.join(ext, "debian-binary")):
+                  os.remove(f)
 
-          LOADER_BIN=(find "TMP_DEB/extract" -name "proot-loader" -type f | head -n 1)
+          targets = {
+              "proot": "libproot.so",
+              "proot-loader": "libproot-loader.so",
+              "proot-loader32": "libproot-loader32.so",
+          }
 
-          LOADER32_BIN=(find "TMP_DEB/extract" -name "proot-loader32" -type f | head -n 1 || true)
+          for root, _, files in os.walk(ext):
+              for fn in files:
+                  src = os.path.join(root, fn)
+                  if fn in targets:
+                      shutil.copy2(src, os.path.join(jni, targets[fn]))
+                  elif fn.startswith("libtalloc.so"):
+                      shutil.copy2(src, os.path.join(jni, "libtalloc.so"))
+                  elif fn.startswith("libandroid-shmem.so"):
+                      shutil.copy2(src, os.path.join(jni, "libandroid-shmem.so"))
 
-          TALLOC_SO=(find "TMP_DEB/extract" -name "libtalloc.so\*" -type f | head -n 1)
+          for so in glob.glob(os.path.join(jni, "*.so")):
+              subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", so], check=False)
+              os.chmod(so, 0o755)
 
-          SHMEM_SO=(find "$TMP_DEB/extract" -name "libandroid-shmem.so\*" -type f | head -n 1)
+              print("Packed:", so, os.path.getsize(so))
 
-          [ -n "$PROOT_BIN" ] && cp -f "$PROOT_BIN" app/src/main/jniLibs/arm64-v8a/libproot.so
-
-          [ -n "$LOADER_BIN" ] && cp -f "$LOADER_BIN" app/src/main/jniLibs/arm64-v8a/libproot-loader.so
-
-          [ -n "$LOADER32_BIN" ] && cp -f "$LOADER32_BIN" app/src/main/jniLibs/arm64-v8a/libproot-loader32.so || true
-
-          [ -n "$TALLOC_SO" ] && cp -f "$TALLOC_SO" app/src/main/jniLibs/arm64-v8a/libtalloc.so
-
-          [ -n "$SHMEM_SO" ] && cp -f "$SHMEM_SO" app/src/main/jniLibs/arm64-v8a/libandroid-shmem.so
-
-          for so in app/src/main/jniLibs/arm64-v8a/*.so; do
-
-            [ -f "$so" ] || continue
-
-            patchelf --set-rpath '$ORIGIN' "$so" 2>/dev/null || true
-
-            chmod 0755 "$so"
-
-          done
-
-          ls -lh app/src/main/jniLibs/arm64-v8a/
+          EOF
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
