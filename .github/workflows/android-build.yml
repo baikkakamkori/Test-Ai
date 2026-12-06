@@ -29,37 +29,19 @@ jobs:
 
           mkdir -p "$TMP_DEB/extract" app/src/main/jniLibs/arm64-v8a
 
-          PACKAGES_URL="${TERMUX_REPO}/dists/stable/main/binary-aarch64/Packages"
+          curl -fsSL "${TERMUX_REPO}/dists/stable/main/binary-aarch64/Packages" -o "$TMP_DEB/Packages"
 
-          curl -fsSL "$PACKAGES_URL" -o "$TMP_DEB/Packages"
+          PROOT_DEB=(grep -E '^Filename: pool/main/p/proot/proot_[0-9].*_aarch64\.deb' "TMP_DEB/Packages" | head -n 1 | cut -d' ' -f2)
 
-          get_deb_path() {
-            local pkg="$1"
+          TALLOC_DEB=(grep -E '^Filename: pool/main/libt/libtalloc/libtalloc_[0-9].**aarch64.deb$' "****TMP_DEB/Packages" | head -n 1 | cut -d' ' -f2)**
 
-            awk -v target="$pkg" '
+          **SHMEM_DEB=****(grep -E '^Filename: pool/main/liba/libandroid-shmem/libandroid-shmem***[0-9].*_aarch64.deb$' "$TMP_DEB/Packages" | head -n 1 | cut -d' ' -f2)
 
-              /^Package: / { cur=$2 }
+          echo "PROOT_DEB=$PROOT_DEB"
 
-              cur == target && /^Filename: / { print $2; exit }
+          echo "TALLOC_DEB=$TALLOC_DEB"
 
-            ' "$TMP_DEB/Packages"
-          }
-
-          echo "===== FINDING TERMUX PACKAGES ====="
-
-          PROOT_DEB=(get_deb_path "proot")
-
-          TALLOC_DEB=(get_deb_path "libtalloc")
-
-          SHMEM_DEB=$(get_deb_path "libandroid-shmem")
-
-          echo "===== SELECTED PACKAGES ====="
-
-          echo "$PROOT_DEB"
-
-          echo "$TALLOC_DEB"
-
-          echo "$SHMEM_DEB"
+          echo "SHMEM_DEB=$SHMEM_DEB"
 
           for deb_rel in "$PROOT_DEB" "$TALLOC_DEB" "$SHMEM_DEB"; do
 
@@ -126,7 +108,7 @@ jobs:
 
           sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Setup Gradle 8.7 (No gradlew required)
+      - name: Setup Gradle 8.7
         uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.7'
