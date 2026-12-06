@@ -63,7 +63,7 @@ fun BuildExportScreen(runtime: LinuxRuntimeManager) {
                         outputLog = "Pushing securely to GitHub (via GIT_ASKPASS, no --force)..."
                         val cleanRemoteUrl = "https://github.com/$githubUsername/$repoName.git"
                         val askPassScript = """
-                            printf '#!/bin/sh\ncase "$1" in\n*Username*) echo "$GIT_USER" ;;\n*Password*) echo "$GIT_TOKEN" ;;\nesac\n' > /tmp/git-askpass.sh
+                            printf '#!/bin/sh\ncase "$1" in\n*Username*) echo "\$GIT_USER" ;;\n*Password*) echo "\$GIT_TOKEN" ;;\nesac\n' > /tmp/git-askpass.sh
                             chmod 700 /tmp/git-askpass.sh
                             git config --global user.email "agent@omnicode.ai"
                             git config --global user.name "OmniCode AI Agent"
@@ -76,7 +76,7 @@ fun BuildExportScreen(runtime: LinuxRuntimeManager) {
                             GIT_ASKPASS=/tmp/git-askpass.sh git push -u origin main
                             EXIT_CODE=$?
                             rm -f /tmp/git-askpass.sh
-                            exit $EXIT_CODE
+                            exit \$EXIT_CODE
                         """.trimIndent()
 
                         val res = runtime.executeInUbuntu(
