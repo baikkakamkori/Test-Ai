@@ -23,9 +23,38 @@ jobs:
           python3 - << 'EOF'
           import urllib.request, os, subprocess, shutil, glob
 
-          base = "https://packages-cf.termux.dev/apt/termux-main"
+          mirrors = [
+              "https://packages-cf.termux.dev/apt/termux-main",
+              "https://packages.termux.dev/apt/termux-main",
+              "https://mirrors.tuna.tsinghua.edu.cn/termux/apt/termux-main",
+          ]
 
-          idx = urllib.request.urlopen(base + "/dists/stable/main/binary-aarch64/Packages").read().decode("utf-8", "ignore")
+          headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
+
+          def fetch_bytes(url):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return resp.read()
+
+          base = None
+
+          idx = ""
+
+          for m in mirrors:
+              try:
+                  print("Trying mirror:", m)
+
+                  idx = fetch_bytes(m + "/dists/stable/main/binary-aarch64/Packages").decode("utf-8", "ignore")
+
+                  base = m
+
+                  break
+
+              except Exception as e:
+                  print("Mirror failed:", m, e)
+
+          if not base:
+              raise RuntimeError("All Termux mirrors failed!")
 
           def find_pkg(name):
               cur_pkg = ""
@@ -55,7 +84,8 @@ jobs:
 
               print("Downloading:", rel)
 
-              urllib.request.urlretrieve(base + "/" + rel, deb)
+              with open(deb, "wb") as f:
+                  f.write(fetch_bytes(base + "/" + rel))
 
               subprocess.run(["ar", "x", deb], cwd=work, check=True)
 
