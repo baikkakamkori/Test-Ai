@@ -22,8 +22,9 @@ data class CommandResult(
 
 class LinuxRuntimeManager(private val context: Context) {
 
+    private val runtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val baseDir = File(context.filesDir, "omnicode_env")
-    private val tmpDir = File(baseDir, "tmp")
+    private val tmpDir = File(context.cacheDir, "proot_tmp")
     private val rootfsDir = File(baseDir, "ubuntu-rootfs")
     val workspaceDir = File(context.filesDir, "workspace")
 
@@ -209,7 +210,7 @@ class LinuxRuntimeManager(private val context: Context) {
     suspend fun startOmniRoute() = withContext(Dispatchers.IO) {
         if (_isOmniRouteRunning.value) return@withContext
         appendLog("[OmniRoute] Starting AI Gateway on http://127.0.0.1:20128 ...")
-        CoroutineScope(Dispatchers.IO).launch {
+        runtimeScope.launch {
             try {
                 val cmd = buildProotCommand("npx omniroute --port 20128")
                 val pb = ProcessBuilder(cmd)
@@ -244,7 +245,7 @@ class LinuxRuntimeManager(private val context: Context) {
         if (_isOpenCodeRunning.value) return@withContext
         syncOpenCodeConfig()
         appendLog("[OpenCode] Starting OpenCode Server on :4096...")
-        CoroutineScope(Dispatchers.IO).launch {
+        runtimeScope.launch {
             try {
                 val cmd = buildProotCommand("cd /workspace && npx opencode serve --port 4096")
                 val pb = ProcessBuilder(cmd)
@@ -322,7 +323,7 @@ class LinuxRuntimeManager(private val context: Context) {
         val env = pb.environment()
         env["PROOT_TMP_DIR"] = tmpDir.absolutePath
         env["PROOT_NO_SECCOMP"] = "1"
-        env["PROOT_NO_TMP_DIR"] = "0"
+        env["PROOT_NO_TMP_DIR"] = "1"
         env["HOME"] = "/root"
         env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         env["TERM"] = "xterm-256color"
