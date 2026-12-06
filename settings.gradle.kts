@@ -13,4 +13,4 @@ mavenCentral()
 }
 }
 rootProject.name = "OmniCode AI"
-include ':app'
+include(":app")
