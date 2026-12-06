@@ -29,16 +29,20 @@ class LinuxRuntimeManager(private val context: Context) {
     private val runtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val baseDir = File(context.filesDir, "omnicode_env")
-    // Use cacheDir for temporary PRoot files and keep rootfs in filesDir
     private val tmpDir = File(context.cacheDir, "proot_tmp")
     private val rootfsDir = File(baseDir, "ubuntu-rootfs")
     val workspaceDir = File(context.filesDir, "workspace")
 
-    // Native library packed inside APK jniLibs/arm64-v8a/libproot.so
-    private val prootBinary = File(context.applicationInfo.nativeLibraryDir, "libproot.so")
+    // Native libraries packed inside APK jniLibs/arm64-v8a/
+    private val nativeLibDir = File(context.applicationInfo.nativeLibraryDir)
+    private val prootBinary = File(nativeLibDir, "libproot.so")
+    private val prootLoader = File(nativeLibDir, "libproot-loader.so")
+    private val prootLoader32 = File(nativeLibDir, "libproot-loader32.so")
 
     private var omniRouteProcess: Process? = null
     private var openCodeProcess: Process? = null
+    @Volatile
+    private var isInstalling = false
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(60, TimeUnit.SECONDS)
@@ -69,8 +73,9 @@ class LinuxRuntimeManager(private val context: Context) {
                     dir.mkdirs()
                 }
             }
-            _isUbuntuReady.value = File(rootfsDir, ".stack_verified").exists()
+            _isUbuntuReady.value = File(rootfsDir, ".stack_verified_v4").exists()
             appendLog("[Native PRoot] Path: ${prootBinary.absolutePath} (Exists: ${prootBinary.exists()}, Exec: ${prootBinary.canExecute()})")
+            appendLog("[Native Loader] Path: ${prootLoader.absolutePath} (Exists: ${prootLoader.exists()}, Exec: ${prootLoader.canExecute()})")
             appendLog("[Android SDK] API ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
         } catch (e: Exception) {
             appendLog("[Init Error] ${e.message}")
@@ -81,6 +86,10 @@ class LinuxRuntimeManager(private val context: Context) {
      * Launches installFullLinuxStack() inside runtimeScope so screen navigation does not cancel it.
      */
     fun launchInstallInBackground(onFinished: ((Boolean) -> Unit)? = null) {
+        if (isInstalling) {
+            appendLog("[Info] Installation already in progress...")
+            return
+        }
         runtimeScope.launch {
             val ok = installFullLinuxStack()
             onFinished?.invoke(ok)
@@ -88,25 +97,24 @@ class LinuxRuntimeManager(private val context: Context) {
     }
 
     /**
-     * Downloads Ubuntu ARM64 RootFS if missing, extracts safely, verifies PRoot execution,
-     * and installs Node.js, Git, OmniRoute, and OpenCode.
+     * Runs installation inside NonCancellable context so even if called from a Compose coroutineScope,
+     * navigating away to the Runtime Terminal tab will NOT cancel the setup.
      */
-    suspend fun installFullLinuxStack(): Boolean = withContext(Dispatchers.IO) {
+    suspend fun installFullLinuxStack(): Boolean = withContext(Dispatchers.IO + NonCancellable) {
+        if (isInstalling) return@withContext false
+        isInstalling = true
         try {
             if (!prootBinary.exists()) {
                 updateStatus("FATAL: libproot.so missing in nativeLibraryDir! Ensure arm64-v8a ABI is packaged.")
                 return@withContext false
             }
-
-            try {
-                if (!prootBinary.canExecute()) {
-                    prootBinary.setExecutable(true, false)
-                }
-            } catch (_: Exception) {
+            if (!prootLoader.exists()) {
+                updateStatus("FATAL: libproot-loader.so missing in nativeLibraryDir! Rebuild APK with updated workflow.")
+                return@withContext false
             }
 
             // Step 1: Download & Extract Ubuntu 24.04 ARM64 RootFS
-            val rootfsMarker = File(rootfsDir, ".rootfs_ok_v3")
+            val rootfsMarker = File(rootfsDir, ".rootfs_ok_v4")
             if (!rootfsMarker.exists()) {
                 if (rootfsDir.exists()) {
                     rootfsDir.deleteRecursively()
@@ -140,12 +148,11 @@ class LinuxRuntimeManager(private val context: Context) {
                 appendLog("[Ubuntu] RootFS extracted & configured.")
             }
 
-            // Step 2: Verify PRoot can execute inside rootfs before running heavy installs
-            updateStatus("Verifying PRoot execution inside Ubuntu RootFS...")
+            // Step 2: Verify Termux PRoot + PROOT_LOADER execution inside rootfs
+            updateStatus("Verifying PRoot + Loader inside Ubuntu RootFS...")
             val probe = executeInUbuntu("uname -a && echo PROOT_ALIVE", forceRootfs = true)
             if (!probe.isSuccess || !probe.output.contains("PROOT_ALIVE")) {
-                updateStatus("PRoot execution blocked on this Android 16 kernel/SELinux policy (Exit ${probe.exitCode}).")
-                appendLog("[Diagnosis] On Android 16 (API 35+), apps without executable app_data / W^X allowance or restricted ptrace/seccomp may block libproot.so execve/chmod.")
+                updateStatus("PRoot verification failed (Exit ${probe.exitCode}). Check Runtime Logs!")
                 return@withContext false
             }
 
@@ -173,7 +180,7 @@ class LinuxRuntimeManager(private val context: Context) {
             }
 
             syncOpenCodeConfig()
-            File(rootfsDir, ".stack_verified").writeText("verified")
+            File(rootfsDir, ".stack_verified_v4").writeText("verified")
             _isUbuntuReady.value = true
             updateStatus("SUCCESS: Ubuntu + Node.js + OmniRoute + OpenCode Verified!")
             return@withContext true
@@ -181,13 +188,11 @@ class LinuxRuntimeManager(private val context: Context) {
             updateStatus("Setup Exception: ${e.message ?: "Unknown error"}")
             appendLog("[Exception] ${e.stackTraceToString()}")
             return@withContext false
+        } finally {
+            isInstalling = false
         }
     }
 
-    /**
-     * Ensures binaries, shared libraries, and shell interpreters exist as real executable files
-     * inside the extracted rootfs (avoids broken symlinks on Android filesystems).
-     */
     private fun ensureRootfsPermissionsAndShells() {
         val executableDirs = listOf("bin", "sbin", "usr/bin", "usr/sbin", "usr/local/bin", "lib", "usr/lib")
         executableDirs.forEach { rel ->
@@ -357,7 +362,7 @@ class LinuxRuntimeManager(private val context: Context) {
             if (!tmpDir.exists()) tmpDir.mkdirs()
             if (!workspaceDir.exists()) workspaceDir.mkdirs()
 
-            val wrappedCommand = "mkdir -p /root /workspace && cd /workspace && $command"
+            val wrappedCommand = "mkdir -p /root /workspace /tmp && cd /workspace && $command"
             val cmd = buildProotCommand(wrappedCommand)
             val pb = ProcessBuilder(cmd)
             setupProotEnv(pb, extraEnv)
@@ -381,14 +386,10 @@ class LinuxRuntimeManager(private val context: Context) {
         }
     }
 
-    /**
-     * Builds PRoot command without `-w` (avoiding `can't chdir ...: Function not implemented` on Android 16)
-     * and uses a safe shell entry inside rootfs.
-     */
     private fun buildProotCommand(shellCommand: String): List<String> {
         val shellPath = when {
-            File(rootfsDir, "bin/sh").exists() && File(rootfsDir, "bin/sh").canExecute() -> "/bin/sh"
-            File(rootfsDir, "bin/bash").exists() && File(rootfsDir, "bin/bash").canExecute() -> "/bin/bash"
+            File(rootfsDir, "bin/bash").exists() -> "/bin/bash"
+            File(rootfsDir, "usr/bin/bash").exists() -> "/usr/bin/bash"
             else -> "/bin/sh"
         }
         return listOf(
@@ -397,6 +398,7 @@ class LinuxRuntimeManager(private val context: Context) {
             "--link2symlink",
             "-r", rootfsDir.absolutePath,
             "-0",
+            "-w", "/workspace",
             "-b", "/dev",
             "-b", "/proc",
             "-b", "/sys",
@@ -405,11 +407,21 @@ class LinuxRuntimeManager(private val context: Context) {
         )
     }
 
+    /**
+     * Critical Android 10-16 W^X bypass:
+     * Points PROOT_LOADER to libproot-loader.so inside read-only nativeLibraryDir
+     * and LD_LIBRARY_PATH to nativeLibraryDir so libtalloc.so & libandroid-shmem.so load cleanly.
+     */
     private fun setupProotEnv(pb: ProcessBuilder, extraEnv: Map<String, String> = emptyMap()) {
         val env = pb.environment()
+        env.remove("LD_PRELOAD")
+        env["LD_LIBRARY_PATH"] = nativeLibDir.absolutePath
+        env["PROOT_LOADER"] = prootLoader.absolutePath
+        if (prootLoader32.exists()) {
+            env["PROOT_LOADER_32"] = prootLoader32.absolutePath
+        }
         env["PROOT_TMP_DIR"] = tmpDir.absolutePath
         env["PROOT_NO_SECCOMP"] = "1"
-        env["PROOT_NO_TMP_DIR"] = "1"
         env["HOME"] = "/root"
         env["TMPDIR"] = "/tmp"
         env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -473,7 +485,6 @@ class LinuxRuntimeManager(private val context: Context) {
             }
         }
 
-        // Materialize symlinks as real files if symlink creation is restricted on Android
         for ((linkRel, target) in symlinks) {
             val linkFile = File(destDir, linkRel)
             linkFile.parentFile?.mkdirs()
@@ -538,9 +549,6 @@ class LinuxRuntimeManager(private val context: Context) {
         _terminalLogs.value = updated
     }
 
-    /**
-     * Copies the full terminal log text to the Android clipboard so logs can be pasted easily.
-     */
     fun copyTerminalLogsToClipboard(): Boolean {
         return try {
             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
