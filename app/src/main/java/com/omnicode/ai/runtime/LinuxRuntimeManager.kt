@@ -36,6 +36,8 @@ class LinuxRuntimeManager(private val context: Context) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(60, TimeUnit.SECONDS)
         .readTimeout(180, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
         .build()
 
     private val _terminalLogs = MutableStateFlow("OmniCode AI Runtime Engine (Android 16 Ready).\n")
@@ -69,8 +71,16 @@ class LinuxRuntimeManager(private val context: Context) {
             }
 
             // ১. Ubuntu 24.04 ARM64 RootFS ডাউনলোড ও Extract
-            val rootfsMarker = File(rootfsDir, ".rootfs_ok")
+            val rootfsMarker = File(rootfsDir, ".rootfs_ok_v2")
             if (!rootfsMarker.exists()) {
+                // আগের অসম্পূর্ণ/ভাঙা rootfs থাকলে পরিষ্কার করা
+                if (rootfsDir.exists()) {
+                    rootfsDir.deleteRecursively()
+                    rootfsDir.mkdirs()
+                }
+                tmpDir.mkdirs()
+                workspaceDir.mkdirs()
+
                 updateStatus("Downloading Ubuntu 24.04 ARM64 RootFS...")
                 val rootfsTar = File(tmpDir, "ubuntu-base.tar.gz")
                 val ubuntuUrl = "https://cdimage.ubuntu.com/ubuntu-base/noble/daily/current/noble-base-arm64.tar.gz"
@@ -79,6 +89,8 @@ class LinuxRuntimeManager(private val context: Context) {
                 updateStatus("Extracting Ubuntu RootFS...")
                 extractTarGz(rootfsTar, rootfsDir)
                 rootfsTar.delete()
+
+                ensureRootfsPermissions()
 
                 val resolvConf = File(rootfsDir, "etc/resolv.conf")
                 resolvConf.parentFile?.mkdirs()
@@ -128,9 +140,36 @@ class LinuxRuntimeManager(private val context: Context) {
         }
     }
 
-    /**
-     * OpenCode-এর অফিশিয়াল কনফিগারেশন ফাইল তৈরি করে সরাসরি OmniRoute-এর সাথে যুক্ত করে
-     */
+    private fun ensureRootfsPermissions() {
+        val executableDirs = listOf("bin", "sbin", "usr/bin", "usr/sbin", "usr/local/bin", "lib", "usr/lib")
+        executableDirs.forEach { rel ->
+            val dir = File(rootfsDir, rel)
+            if (dir.exists()) {
+                dir.walkTopDown().forEach { f ->
+                    if (f.isFile) {
+                        f.setReadable(true, false)
+                        if (rel.contains("bin") || f.name.endsWith(".so") || f.name.contains(".so.")) {
+                            f.setExecutable(true, false)
+                        }
+                    }
+                }
+            }
+        }
+        // /bin/sh ও /usr/bin/bash বিদ্যমান না থাকলে fallback তৈরি
+        val binSh = File(rootfsDir, "bin/sh")
+        val usrBinBash = File(rootfsDir, "usr/bin/bash")
+        val binBash = File(rootfsDir, "bin/bash")
+        if (!binSh.exists() && binBash.exists()) {
+            binBash.copyTo(binSh, overwrite = true)
+            binSh.setExecutable(true, false)
+        }
+        if (!usrBinBash.exists() && binBash.exists()) {
+            usrBinBash.parentFile?.mkdirs()
+            binBash.copyTo(usrBinBash, overwrite = true)
+            usrBinBash.setExecutable(true, false)
+        }
+    }
+
     fun syncOpenCodeConfig() {
         val prefs = context.getSharedPreferences("omnicode_keys", Context.MODE_PRIVATE)
         val useLocalOmniRoute = prefs.getBoolean("use_omniroute", true)
@@ -263,17 +302,19 @@ class LinuxRuntimeManager(private val context: Context) {
     }
 
     private fun buildProotCommand(shellCommand: String): List<String> {
+        val shellPath = if (File(rootfsDir, "bin/bash").exists()) "/bin/bash" else "/bin/sh"
         return listOf(
             prootBinary.absolutePath,
             "--kill-on-exit",
+            "--link2symlink",
             "-r", rootfsDir.absolutePath,
             "-0",
-            "-w", "/workspace",
+            "-w", "/root",
             "-b", "/dev",
             "-b", "/proc",
             "-b", "/sys",
             "-b", "${workspaceDir.absolutePath}:/workspace",
-            "/bin/bash", "-c", shellCommand
+            shellPath, "-c", shellCommand
         )
     }
 
@@ -281,6 +322,7 @@ class LinuxRuntimeManager(private val context: Context) {
         val env = pb.environment()
         env["PROOT_TMP_DIR"] = tmpDir.absolutePath
         env["PROOT_NO_SECCOMP"] = "1"
+        env["PROOT_NO_TMP_DIR"] = "0"
         env["HOME"] = "/root"
         env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         env["TERM"] = "xterm-256color"
@@ -299,32 +341,65 @@ class LinuxRuntimeManager(private val context: Context) {
 
     private fun extractTarGz(tarGzFile: File, destDir: File) {
         val canonicalDest = destDir.canonicalPath + File.separator
+        val symlinks = mutableListOf<Pair<String, String>>()
+
         FileInputStream(tarGzFile).use { fis ->
             BufferedInputStream(fis).use { bis ->
                 GzipCompressorInputStream(bis).use { gzis ->
                     TarArchiveInputStream(gzis).use { tais ->
                         var entry = tais.nextEntry
                         while (entry != null) {
-                            val outFile = File(destDir, entry.name)
-                            if (!outFile.canonicalPath.startsWith(canonicalDest)) {
-                                throw SecurityException("Blocked Zip-Slip entry: ${entry.name}")
-                            }
-                            if (entry.isDirectory) {
-                                outFile.mkdirs()
-                            } else if (entry.isSymbolicLink) {
-                                try {
-                                    Runtime.getRuntime().exec(arrayOf("ln", "-sf", entry.linkName, outFile.absolutePath)).waitFor()
-                                } catch (_: Exception) {}
-                            } else {
-                                outFile.parentFile?.mkdirs()
-                                FileOutputStream(outFile).use { fos -> tais.copyTo(fos) }
-                                if ((entry.mode and 0b001001001) != 0) {
-                                    outFile.setExecutable(true, false)
+                            val cleanName = entry.name.removePrefix("./")
+                            if (cleanName.isNotEmpty()) {
+                                val outFile = File(destDir, cleanName)
+                                if (!outFile.canonicalPath.startsWith(canonicalDest) && outFile.canonicalPath != destDir.canonicalPath) {
+                                    throw SecurityException("Blocked Zip-Slip entry: ${entry.name}")
+                                }
+                                if (entry.isDirectory) {
+                                    outFile.mkdirs()
+                                } else if (entry.isSymbolicLink) {
+                                    symlinks.add(cleanName to entry.linkName)
+                                } else {
+                                    outFile.parentFile?.mkdirs()
+                                    FileOutputStream(outFile).use { fos -> tais.copyTo(fos) }
+                                    outFile.setReadable(true, false)
+                                    if ((entry.mode and 0b001001001) != 0) {
+                                        outFile.setExecutable(true, false)
+                                    }
                                 }
                             }
                             entry = tais.nextEntry
                         }
                     }
+                }
+            }
+        }
+
+        // Symlink গুলো সেট করা; সিমলিংক কাজ না করলে আসল ফাইল কপি করে বসানো
+        for ((linkRel, target) in symlinks) {
+            val linkFile = File(destDir, linkRel)
+            linkFile.parentFile?.mkdirs()
+            if (linkFile.exists()) linkFile.delete()
+            var created = false
+            try {
+                val p = Runtime.getRuntime().exec(arrayOf("ln", "-sf", target, linkFile.absolutePath))
+                if (p.waitFor() == 0 && linkFile.exists()) {
+                    created = true
+                }
+            } catch (_: Exception) {}
+
+            if (!created) {
+                val resolvedTarget = if (target.startsWith("/")) {
+                    File(destDir, target.removePrefix("/"))
+                } else {
+                    File(linkFile.parentFile, target)
+                }
+                if (resolvedTarget.exists() && resolvedTarget.isFile) {
+                    try {
+                        resolvedTarget.copyTo(linkFile, overwrite = true)
+                        linkFile.setReadable(true, false)
+                        linkFile.setExecutable(resolvedTarget.canExecute(), false)
+                    } catch (_: Exception) {}
                 }
             }
         }
