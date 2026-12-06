@@ -15,7 +15,7 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Pack Termux Android-16 PRoot, Loader and Shared Libraries
+      - name: Pack Termux Android 16 PRoot and Dependencies into jniLibs
         shell: bash
         run: |
           set -euo pipefail
@@ -23,79 +23,96 @@ jobs:
           sudo apt-get update -y
           sudo apt-get install -y binutils patchelf zstd tar curl grep coreutils
 
-          mkdir -p /tmp/termux_proot
+          TERMUX_REPO="https://packages.termux.dev/apt/termux-main"
+          TMP_DEB="/tmp/termux-debs"
+
+          rm -rf "$TMP_DEB"
+          mkdir -p "$TMP_DEB/extract"
           mkdir -p app/src/main/jniLibs/arm64-v8a
 
-          cd /tmp/termux_proot
+          PACKAGES_URL="${TERMUX_REPO}/dists/stable/main/binary-aarch64/Packages"
 
-          BASE_URL="https://packages.termux.dev/apt/termux-main/pool/main"
+          curl -fsSL "$PACKAGES_URL" -o "$TMP_DEB/Packages"
+
+          get_deb_path() {
+            local pkg="$1"
+
+            awk -v target="$pkg" '
+              /^Package: / { cur=$2 }
+              cur == target && /^Filename: / { print $2; exit }
+            ' "$TMP_DEB/Packages"
+          }
 
           echo "===== FINDING TERMUX PACKAGES ====="
 
-          PROOT_DEB=$(curl -fsSL "$BASE_URL/p/proot/" | grep -oE 'proot_[0-9][^"< >]*_aarch64\.deb' | sort -Vu | tail -n1)
-
-          TALLOC_DEB=$(curl -fsSL "$BASE_URL/libt/libtalloc/" | grep -oE 'libtalloc_[0-9][^"< >]*_aarch64\.deb' | sort -Vu | tail -n1)
-
-          SHMEM_DEB=$(curl -fsSL "$BASE_URL/liba/libandroid-shmem/" | grep -oE 'libandroid-shmem_[0-9][^"< >]*_aarch64\.deb' | sort -Vu | tail -n1)
-
-          if [ -z "$PROOT_DEB" ] || [ -z "$TALLOC_DEB" ] || [ -z "$SHMEM_DEB" ]; then
-            echo "ERROR: Failed to find required Termux packages."
-            exit 1
-          fi
+          PROOT_DEB=$(get_deb_path "proot")
+          TALLOC_DEB=$(get_deb_path "libtalloc")
+          SHMEM_DEB=$(get_deb_path "libandroid-shmem")
 
           echo "===== SELECTED PACKAGES ====="
           echo "$PROOT_DEB"
           echo "$TALLOC_DEB"
           echo "$SHMEM_DEB"
 
-          extract_deb() {
-            local url="$1"
-            local out="$2"
+          for deb_rel in "$PROOT_DEB" "$TALLOC_DEB" "$SHMEM_DEB"; do
+            if [ -z "$deb_rel" ]; then
+              echo "ERROR: Missing Termux package"
+              exit 1
+            fi
 
-            mkdir -p "$out"
+            local_deb="$TMP_DEB/$(basename "$deb_rel")"
+            pkg_name="$(basename "$deb_rel" .deb)"
+            extract_dir="$TMP_DEB/extract/$pkg_name"
 
-            curl -fL "$url" -o "$out/pkg.deb"
+            mkdir -p "$extract_dir"
+
+            curl -fsSL "${TERMUX_REPO}/${deb_rel}" -o "$local_deb"
 
             (
-              cd "$out"
-              ar x pkg.deb
+              cd "$extract_dir"
+              ar x "$local_deb"
               tar -xf data.tar.*
             )
-          }
 
-          extract_deb "$BASE_URL/p/proot/$PROOT_DEB" "/tmp/termux_proot/proot_pkg"
-
-          extract_deb "$BASE_URL/libt/libtalloc/$TALLOC_DEB" "/tmp/termux_proot/talloc_pkg"
-
-          extract_deb "$BASE_URL/liba/libandroid-shmem/$SHMEM_DEB" "/tmp/termux_proot/shmem_pkg"
+            rm -f "$extract_dir"/data.tar.* \
+                  "$extract_dir"/control.tar.* \
+                  "$extract_dir"/debian-binary 2>/dev/null || true
+          done
 
           JNI_DIR="$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
 
-          PROOT_ROOT="/tmp/termux_proot/proot_pkg/data/data/com.termux/files/usr"
+          echo "===== FINDING PRoot BINARY ====="
 
-          echo "===== COPYING PRoot BINARIES ====="
+          PROOT_BIN=$(find "$TMP_DEB/extract" -type f -path '*/usr/bin/proot' | head -n 1)
 
-          cp -L "$PROOT_ROOT/bin/proot" "$JNI_DIR/libproot.so"
+          LOADER_BIN=$(find "$TMP_DEB/extract" -type f -path '*/usr/libexec/proot/loader' | head -n 1)
 
-          cp -L "$PROOT_ROOT/libexec/proot/loader" "$JNI_DIR/libproot-loader.so"
+          LOADER32_BIN=$(find "$TMP_DEB/extract" -type f -path '*/usr/libexec/proot/loader32' | head -n 1 || true)
 
-          if [ -f "$PROOT_ROOT/libexec/proot/loader32" ]; then
-            cp -L "$PROOT_ROOT/libexec/proot/loader32" "$JNI_DIR/libproot-loader32.so"
-          fi
+          TALLOC_SO=$(find "$TMP_DEB/extract" -type f -name 'libtalloc.so*' | head -n 1)
 
-          echo "===== FINDING SHARED LIBRARIES ====="
+          SHMEM_SO=$(find "$TMP_DEB/extract" -type f -name 'libandroid-shmem.so*' | head -n 1)
 
-          TALLOC_SO=$(find /tmp/termux_proot/talloc_pkg -type f -name 'libtalloc.so*' | head -n1)
-
-          SHMEM_SO=$(find /tmp/termux_proot/shmem_pkg -type f -name 'libandroid-shmem.so*' | head -n1)
-
-          if [ -z "$TALLOC_SO" ] || [ -z "$SHMEM_SO" ]; then
-            echo "ERROR: Required shared libraries were not found."
+          if [ -z "$PROOT_BIN" ] || [ -z "$LOADER_BIN" ]; then
+            echo "ERROR: PRoot binary or loader not found"
             exit 1
           fi
 
-          cp -L "$TALLOC_SO" "$JNI_DIR/libtalloc.so"
+          if [ -z "$TALLOC_SO" ] || [ -z "$SHMEM_SO" ]; then
+            echo "ERROR: Required shared libraries not found"
+            exit 1
+          fi
 
+          echo "===== COPYING NATIVE FILES ====="
+
+          cp -L "$PROOT_BIN" "$JNI_DIR/libproot.so"
+          cp -L "$LOADER_BIN" "$JNI_DIR/libproot-loader.so"
+
+          if [ -n "$LOADER32_BIN" ]; then
+            cp -L "$LOADER32_BIN" "$JNI_DIR/libproot-loader32.so"
+          fi
+
+          cp -L "$TALLOC_SO" "$JNI_DIR/libtalloc.so"
           cp -L "$SHMEM_SO" "$JNI_DIR/libandroid-shmem.so"
 
           echo "===== PATCHING ELF LIBRARIES ====="
@@ -115,7 +132,12 @@ jobs:
             esac
           done
 
-          chmod 755 "$JNI_DIR"/*.so
+          for so in "$JNI_DIR"/*.so; do
+            [ -f "$so" ] || continue
+
+            patchelf --set-rpath '$ORIGIN' "$so" 2>/dev/null || true
+            chmod 0755 "$so"
+          done
 
           echo "===== NATIVE LIBRARIES ====="
           ls -lh "$JNI_DIR"
@@ -123,7 +145,7 @@ jobs:
           echo "===== PRoot DEPENDENCIES ====="
           patchelf --print-needed "$JNI_DIR/libproot.so"
 
-          echo "===== PRoot ELF INFO ====="
+          echo "===== ELF INFO ====="
           file "$JNI_DIR/libproot.so"
 
       - name: Set up JDK 17
@@ -135,29 +157,44 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Install Android SDK Components
+      - name: Install Android 34 and 36 Platforms
+        shell: bash
         run: |
-          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-34" \
+            "platforms;android-36" \
+            "build-tools;34.0.0"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3
 
       - name: Verify Build Environment
+        shell: bash
         run: |
           java -version
+
           echo "===== PROJECT FILES ====="
           ls -la
+
           echo "===== GRADLE FILES ====="
           find . -maxdepth 3 \( -name "build.gradle" -o -name "build.gradle.kts" -o -name "settings.gradle" -o -name "settings.gradle.kts" \)
-      - name: Build OmniCode AI Debug APK
-        run: |
+
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew
-            ./gradlew assembleDebug --no-daemon
+            ./gradlew --version
           else
-            gradle assembleDebug --no-daemon
+            echo "ERROR: Gradle Wrapper gradlew not found in repository root"
+            exit 1
           fi
 
+      - name: Build OmniCode AI Debug APK
+        shell: bash
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Upload OmniCode AI APK
         if: success()
