@@ -30,13 +30,14 @@ class LinuxRuntimeManager(private val context: Context) {
     private val baseDir = File(context.filesDir, "omnicode_env")
     private val tmpDir = File(context.cacheDir, "proot_tmp")
     private val rootfsDir = File(baseDir, "ubuntu-rootfs")
+    private val nativeShimDir = File(baseDir, "native_libs")
     val workspaceDir = File(context.filesDir, "workspace")
 
     private val nativeLibDir = File(context.applicationInfo.nativeLibraryDir)
     private val prootBinary = File(nativeLibDir, "libproot.so")
     private val prootLoader = File(nativeLibDir, "libproot-loader.so")
     private val prootLoader32 = File(nativeLibDir, "libproot-loader32.so")
-    private val libTalloc2 = File(nativeLibDir, "libtalloc.so.2")
+    private val libTalloc = File(nativeLibDir, "libtalloc.so")
 
     private var omniRouteProcess: Process? = null
     private var openCodeProcess: Process? = null
@@ -67,18 +68,41 @@ class LinuxRuntimeManager(private val context: Context) {
 
     init {
         try {
-            listOf(baseDir, tmpDir, rootfsDir, workspaceDir).forEach { dir ->
+            listOf(baseDir, tmpDir, rootfsDir, nativeShimDir, workspaceDir).forEach { dir ->
                 if (!dir.exists()) {
                     dir.mkdirs()
                 }
             }
+            prepareNativeLibraryLinks()
             _isUbuntuReady.value = File(rootfsDir, ".stack_verified_v4").exists()
             appendLog("[Native PRoot] Path: ${prootBinary.absolutePath} (Exists: ${prootBinary.exists()}, Exec: ${prootBinary.canExecute()})")
             appendLog("[Native Loader] Path: ${prootLoader.absolutePath} (Exists: ${prootLoader.exists()}, Exec: ${prootLoader.canExecute()})")
-            appendLog("[Native talloc.so.2] Path: ${libTalloc2.absolutePath} (Exists: ${libTalloc2.exists()})")
+            appendLog("[Native talloc.so] Path: ${libTalloc.absolutePath} (Exists: ${libTalloc.exists()})")
             appendLog("[Android SDK] API ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
         } catch (e: Exception) {
             appendLog("[Init Error] ${e.message}")
+        }
+    }
+
+    private fun prepareNativeLibraryLinks() {
+        try {
+            if (!nativeShimDir.exists()) {
+                nativeShimDir.mkdirs()
+            }
+            if (libTalloc.exists()) {
+                val talloc2Link = File(nativeShimDir, "libtalloc.so.2")
+                if (talloc2Link.exists() || talloc2Link.isDirectory) {
+                    talloc2Link.delete()
+                }
+                val proc = Runtime.getRuntime().exec(arrayOf("ln", "-sf", libTalloc.absolutePath, talloc2Link.absolutePath))
+                if (proc.waitFor() != 0 || !talloc2Link.exists()) {
+                    libTalloc.copyTo(talloc2Link, overwrite = true)
+                }
+                talloc2Link.setReadable(true, false)
+                talloc2Link.setExecutable(true, false)
+            }
+        } catch (e: Exception) {
+            appendLog("[Native Link Error] ${e.message}")
         }
     }
 
@@ -105,10 +129,11 @@ class LinuxRuntimeManager(private val context: Context) {
                 updateStatus("FATAL: libproot-loader.so missing in nativeLibraryDir! Rebuild APK with updated workflow.")
                 return@withContext false
             }
-            if (!libTalloc2.exists()) {
-                updateStatus("FATAL: libtalloc.so.2 missing in nativeLibraryDir! Rebuild APK with updated workflow.")
+            if (!libTalloc.exists()) {
+                updateStatus("FATAL: libtalloc.so missing in nativeLibraryDir! Rebuild APK with updated workflow.")
                 return@withContext false
             }
+            prepareNativeLibraryLinks()
 
             val rootfsMarker = File(rootfsDir, ".rootfs_ok_v4")
             if (!rootfsMarker.exists()) {
@@ -404,7 +429,7 @@ class LinuxRuntimeManager(private val context: Context) {
     private fun setupProotEnv(pb: ProcessBuilder, extraEnv: Map<String, String> = emptyMap()) {
         val env = pb.environment()
         env.remove("LD_PRELOAD")
-        env["LD_LIBRARY_PATH"] = nativeLibDir.absolutePath
+        env["LD_LIBRARY_PATH"] = "${nativeShimDir.absolutePath}:${nativeLibDir.absolutePath}"
         env["PROOT_LOADER"] = prootLoader.absolutePath
         if (prootLoader32.exists()) {
             env["PROOT_LOADER_32"] = prootLoader32.absolutePath
