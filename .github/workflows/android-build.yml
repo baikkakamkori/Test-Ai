@@ -14,65 +14,69 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Pack Termux Android 16 PRoot + Dependencies into jniLibs
+      - name: Pack Termux PRoot & Loader into jniLibs (Android 16 W^X Safe)
         run: |
           sudo apt-get update -y
 
           sudo apt-get install -y binutils patchelf zstd tar python3
 
           python3 - << 'EOF'
-          import os, re, glob, shutil, subprocess, urllib.request
+          import urllib.request, os, subprocess, shutil, glob
 
-          repo = "https://packages.termux.dev/apt/termux-main"
+          base = "https://packages-cf.termux.dev/apt/termux-main"
 
-          tmp = "/tmp/termux-debs"
+          idx = urllib.request.urlopen(base + "/dists/stable/main/binary-aarch64/Packages").read().decode("utf-8", "ignore")
 
-          ext = os.path.join(tmp, "extract")
+          def find_pkg(name):
+              cur_pkg = ""
+              for line in idx.splitlines():
+                  if line.startswith("Package: "):
+                      cur_pkg = line.split(": ", 1)[1].strip()
+                  elif line.startswith("Filename: ") and cur_pkg == name:
+                      return line.split(": ", 1)[1].strip()
+              raise RuntimeError("Package not found: " + name)
+
+          work = "/tmp/proot_work"
+
+          ext = os.path.join(work, "extracted")
 
           jni = "app/src/main/jniLibs/arm64-v8a"
 
-          shutil.rmtree(tmp, ignore_errors=True)
+          shutil.rmtree(work, ignore_errors=True)
 
           os.makedirs(ext, exist_ok=True)
 
           os.makedirs(jni, exist_ok=True)
 
-          pkg_url = repo + "/dists/stable/main/binary-aarch64/Packages"
+          for pkg in ["proot", "libtalloc", "libandroid-shmem"]:
+              rel = find_pkg(pkg)
 
-          pkgs = urllib.request.urlopen(pkg_url).read().decode("utf-8", errors="ignore")
-
-          patterns = [
-              r"^Filename:\s*(pool/main/p/proot/proot_[0-9][^\s]*_aarch64.deb)$",
-              r"^Filename:\s*(pool/main/libt/libtalloc/libtalloc_[0-9][^\s]*_aarch64.deb)$",
-              r"^Filename:\s*(pool/main/liba/libandroid-shmem/libandroid-shmem_[0-9][^\s]*_aarch64.deb)$",
-          ]
-
-          for pat in patterns:
-              m = re.search(pat, pkgs, re.MULTILINE)
-              if not m:
-                  raise RuntimeError(f"Package not found for pattern: {pat}")
-
-              rel = m.group(1)
+              deb = os.path.join(work, pkg + ".deb")
 
               print("Downloading:", rel)
 
-              deb_path = os.path.join(tmp, os.path.basename(rel))
+              urllib.request.urlretrieve(base + "/" + rel, deb)
 
-              urllib.request.urlretrieve(repo + "/" + rel, deb_path)
+              subprocess.run(["ar", "x", deb], cwd=work, check=True)
 
-              subprocess.run(["ar", "-x", deb_path], cwd=ext, check=True)
+              for data_tar in glob.glob(os.path.join(work, "data.tar*")):
+                  if data_tar.endswith(".zst"):
+                      subprocess.run(["tar", "--use-compress-program=unzstd", "-xf", data_tar, "-C", ext], check=True)
+                  else:
+                      subprocess.run(["tar", "-xf", data_tar, "-C", ext], check=True)
 
-              data_files = glob.glob(os.path.join(ext, "data.tar.*"))
+                  os.remove(data_tar)
 
-              subprocess.run(["tar", "-xf", data_files[0], "-C", ext], check=True)
-
-              for f in glob.glob(os.path.join(ext, "*.tar.*")) + glob.glob(os.path.join(ext, "debian-binary")):
-                  os.remove(f)
+              for f in glob.glob(os.path.join(work, "control.tar*")) + [os.path.join(work, "debian-binary")]:
+                  if os.path.exists(f):
+                      os.remove(f)
 
           targets = {
               "proot": "libproot.so",
               "proot-loader": "libproot-loader.so",
+              "loader": "libproot-loader.so",
               "proot-loader32": "libproot-loader32.so",
+              "loader32": "libproot-loader32.so",
           }
 
           for root, _, files in os.walk(ext):
@@ -85,8 +89,12 @@ jobs:
                   elif fn.startswith("libandroid-shmem.so"):
                       shutil.copy2(src, os.path.join(jni, "libandroid-shmem.so"))
 
+          if not os.path.exists(os.path.join(jni, "libproot-loader.so")):
+              raise RuntimeError(f"libproot-loader.so missing! Packed: {os.listdir(jni)}")
+
           for so in glob.glob(os.path.join(jni, "*.so")):
               subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", so], check=False)
+
               os.chmod(so, 0o755)
 
               print("Packed:", so, os.path.getsize(so))
@@ -102,7 +110,7 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Install Android 34 Platform & Build Tools
+      - name: Install Android SDK 34 Platform & Build Tools
         run: |
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
 
