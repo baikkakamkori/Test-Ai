@@ -5,14 +5,14 @@ plugins {
 
 android {
     namespace = "com.omnicode.ai"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.omnicode.ai"
         minSdk = 26
-        targetSdk = 34
-        versionCode = 3
-        versionName = "3.0.0"
+        targetSdk = 36
+        versionCode = 4
+        versionName = "4.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -21,7 +21,7 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = true // nativeLibraryDir-এ libproot.so এক্সট্র্যাক্ট নিশ্চিত করে
+            useLegacyPackaging = true
         }
     }
 
@@ -30,16 +30,20 @@ android {
             isMinifyEnabled = false
         }
     }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
     kotlinOptions {
         jvmTarget = "17"
     }
+
     buildFeatures {
         compose = true
     }
+
     composeOptions {
         kotlinCompilerExtensionVersion = "1.5.8"
     }
