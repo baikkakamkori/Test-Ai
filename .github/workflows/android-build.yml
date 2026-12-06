@@ -46,8 +46,7 @@ jobs:
 
       - name: Build OmniCode AI Debug APK
         run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          gradle assembleDebug --no-daemon --stacktrace
 
       - name: Upload OmniCode AI APK
         if: success()
