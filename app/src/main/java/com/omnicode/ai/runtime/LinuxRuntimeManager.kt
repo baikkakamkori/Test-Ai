@@ -1,6 +1,7 @@
 package com.omnicode.ai.runtime
 
 import android.content.Context
+import android.os.Build
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -22,13 +23,16 @@ data class CommandResult(
 
 class LinuxRuntimeManager(private val context: Context) {
 
+    // Dedicated long-lived scope so UI screen transitions do not cancel installations
     private val runtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val baseDir = File(context.filesDir, "omnicode_env")
+    // Use cacheDir for temporary PRoot files and keep rootfs in filesDir
     private val tmpDir = File(context.cacheDir, "proot_tmp")
     private val rootfsDir = File(baseDir, "ubuntu-rootfs")
     val workspaceDir = File(context.filesDir, "workspace")
 
-    // Android 16 SELinux/W^X Bypass: nativeLibraryDir থেকে libproot.so লোড করা হয়
+    // Native library packed inside APK jniLibs/arm64-v8a/libproot.so
     private val prootBinary = File(context.applicationInfo.nativeLibraryDir, "libproot.so")
 
     private var omniRouteProcess: Process? = null
@@ -41,7 +45,7 @@ class LinuxRuntimeManager(private val context: Context) {
         .followSslRedirects(true)
         .build()
 
-    private val _terminalLogs = MutableStateFlow("OmniCode AI Runtime Engine (Android 16 Ready).\n")
+    private val _terminalLogs = MutableStateFlow("OmniCode AI Runtime Engine (Android ${Build.VERSION.RELEASE} Ready).\n")
     val terminalLogs: StateFlow<String> = _terminalLogs
 
     private val _installProgress = MutableStateFlow("")
@@ -57,28 +61,46 @@ class LinuxRuntimeManager(private val context: Context) {
     val isOpenCodeRunning: StateFlow<Boolean> = _isOpenCodeRunning
 
     init {
-        listOf(baseDir, tmpDir, rootfsDir, workspaceDir).forEach {
-            if (!it.exists()) it.mkdirs()
+        try {
+            listOf(baseDir, tmpDir, rootfsDir, workspaceDir).forEach { dir ->
+                if (!dir.exists()) {
+                    dir.mkdirs()
+                }
+            }
+            _isUbuntuReady.value = File(rootfsDir, ".stack_verified").exists()
+            appendLog("[Native PRoot] Path: ${prootBinary.absolutePath} (Exists: ${prootBinary.exists()}, Exec: ${prootBinary.canExecute()})")
+            appendLog("[Android SDK] API ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
+        } catch (e: Exception) {
+            appendLog("[Init Error] ${e.message}")
         }
-        _isUbuntuReady.value = File(rootfsDir, ".stack_verified").exists()
-        appendLog("[Native PRoot] Path: ${prootBinary.absolutePath} (Exists: ${prootBinary.exists()}, Exec: ${prootBinary.canExecute()})")
     }
 
+    /**
+     * Downloads Ubuntu ARM64 RootFS if missing, extracts safely, verifies PRoot execution,
+     * and installs Node.js, Git, OmniRoute, and OpenCode.
+     */
     suspend fun installFullLinuxStack(): Boolean = withContext(Dispatchers.IO) {
         try {
             if (!prootBinary.exists()) {
-                updateStatus("FATAL: libproot.so missing in nativeLibraryDir! Ensure arm64-v8a ABI.")
+                updateStatus("FATAL: libproot.so missing in nativeLibraryDir! Ensure arm64-v8a ABI is packaged.")
                 return@withContext false
             }
 
-            // ১. Ubuntu 24.04 ARM64 RootFS ডাউনলোড ও Extract
-            val rootfsMarker = File(rootfsDir, ".rootfs_ok_v2")
+            // Ensure proot binary is executable if possible
+            try {
+                if (!prootBinary.canExecute()) {
+                    prootBinary.setExecutable(true, false)
+                }
+            } catch (_: Exception) {
+            }
+
+            // Step 1: Download & Extract Ubuntu 24.04 ARM64 RootFS
+            val rootfsMarker = File(rootfsDir, ".rootfs_ok_v3")
             if (!rootfsMarker.exists()) {
-                // আগের অসম্পূর্ণ/ভাঙা rootfs থাকলে পরিষ্কার করা
                 if (rootfsDir.exists()) {
                     rootfsDir.deleteRecursively()
-                    rootfsDir.mkdirs()
                 }
+                rootfsDir.mkdirs()
                 tmpDir.mkdirs()
                 workspaceDir.mkdirs()
 
@@ -89,15 +111,16 @@ class LinuxRuntimeManager(private val context: Context) {
 
                 updateStatus("Extracting Ubuntu RootFS...")
                 extractTarGz(rootfsTar, rootfsDir)
-                rootfsTar.delete()
+                if (rootfsTar.exists()) {
+                    rootfsTar.delete()
+                }
 
-                ensureRootfsPermissions()
+                ensureRootfsPermissionsAndShells()
 
                 val resolvConf = File(rootfsDir, "etc/resolv.conf")
                 resolvConf.parentFile?.mkdirs()
                 resolvConf.writeText("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
 
-                // PRoot এর ভেতরে apt sandbox ইউজার সমস্যা এড়াতে কনফিগার করা
                 val aptConf = File(rootfsDir, "etc/apt/apt.conf.d/99sandbox")
                 aptConf.parentFile?.mkdirs()
                 aptConf.writeText("APT::Sandbox::User \"root\";\n")
@@ -106,7 +129,16 @@ class LinuxRuntimeManager(private val context: Context) {
                 appendLog("[Ubuntu] RootFS extracted & configured.")
             }
 
-            // ২. Exit-Code Verified Node.js, Git, OmniRoute & OpenCode Installation
+            // Step 2: Verify PRoot can execute inside rootfs before running heavy installs
+            updateStatus("Verifying PRoot execution inside Ubuntu RootFS...")
+            val probe = executeInUbuntu("uname -a && echo PROOT_ALIVE", forceRootfs = true)
+            if (!probe.isSuccess || !probe.output.contains("PROOT_ALIVE")) {
+                updateStatus("PRoot execution blocked on this Android 16 kernel/SELinux policy (Exit ${probe.exitCode}).")
+                appendLog("[Diagnosis] On Android 16 (API 35+), apps without executable app_data / W^X allowance or restricted ptrace/seccomp may block libproot.so execve/chmod.")
+                return@withContext false
+            }
+
+            // Step 3: Install Node.js, Git, OmniRoute & OpenCode
             updateStatus("Installing Node.js 22, Git, OmniRoute & OpenCode (Verified Mode)...")
             val setupScript = """
                 set -e
@@ -135,76 +167,103 @@ class LinuxRuntimeManager(private val context: Context) {
             updateStatus("SUCCESS: Ubuntu + Node.js + OmniRoute + OpenCode Verified!")
             return@withContext true
         } catch (e: Exception) {
-            updateStatus("Setup Exception: ${e.message}")
+            updateStatus("Setup Exception: ${e.message ?: "Unknown error"}")
             appendLog("[Exception] ${e.stackTraceToString()}")
             return@withContext false
         }
     }
 
-    private fun ensureRootfsPermissions() {
+    /**
+     * Ensures binaries, shared libraries, and shell interpreters exist as real executable files
+     * inside the extracted rootfs (avoids broken symlinks on Android filesystems).
+     */
+    private fun ensureRootfsPermissionsAndShells() {
         val executableDirs = listOf("bin", "sbin", "usr/bin", "usr/sbin", "usr/local/bin", "lib", "usr/lib")
         executableDirs.forEach { rel ->
             val dir = File(rootfsDir, rel)
             if (dir.exists()) {
                 dir.walkTopDown().forEach { f ->
-                    if (f.isFile) {
-                        f.setReadable(true, false)
-                        if (rel.contains("bin") || f.name.endsWith(".so") || f.name.contains(".so.")) {
-                            f.setExecutable(true, false)
+                    try {
+                        if (f.isFile) {
+                            f.setReadable(true, false)
+                            if (rel.contains("bin") || f.name.endsWith(".so") || f.name.contains(".so.")) {
+                                f.setExecutable(true, false)
+                            }
                         }
+                    } catch (_: Exception) {
                     }
                 }
             }
         }
-        // /bin/sh ও /usr/bin/bash বিদ্যমান না থাকলে fallback তৈরি
-        val binSh = File(rootfsDir, "bin/sh")
-        val usrBinBash = File(rootfsDir, "usr/bin/bash")
-        val binBash = File(rootfsDir, "bin/bash")
-        if (!binSh.exists() && binBash.exists()) {
-            binBash.copyTo(binSh, overwrite = true)
-            binSh.setExecutable(true, false)
-        }
-        if (!usrBinBash.exists() && binBash.exists()) {
-            usrBinBash.parentFile?.mkdirs()
-            binBash.copyTo(usrBinBash, overwrite = true)
-            usrBinBash.setExecutable(true, false)
+
+        val candidates = listOf(
+            File(rootfsDir, "usr/bin/bash"),
+            File(rootfsDir, "bin/bash"),
+            File(rootfsDir, "usr/bin/dash"),
+            File(rootfsDir, "bin/dash"),
+            File(rootfsDir, "usr/bin/sh"),
+            File(rootfsDir, "bin/sh")
+        )
+        val workingShell = candidates.firstOrNull { it.exists() && it.isFile && it.length() > 0L }
+
+        if (workingShell != null) {
+            listOf(
+                File(rootfsDir, "bin/sh"),
+                File(rootfsDir, "usr/bin/sh"),
+                File(rootfsDir, "bin/bash"),
+                File(rootfsDir, "usr/bin/bash")
+            ).forEach { targetShell ->
+                try {
+                    if (!targetShell.exists() || targetShell.length() == 0L) {
+                        targetShell.parentFile?.mkdirs()
+                        workingShell.copyTo(targetShell, overwrite = true)
+                    }
+                    targetShell.setReadable(true, false)
+                    targetShell.setExecutable(true, false)
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 
     fun syncOpenCodeConfig() {
-        val prefs = context.getSharedPreferences("omnicode_keys", Context.MODE_PRIVATE)
-        val useLocalOmniRoute = prefs.getBoolean("use_omniroute", true)
-        val baseUrl = if (useLocalOmniRoute) {
-            "http://127.0.0.1:20128/v1"
-        } else {
-            prefs.getString("custom_endpoint", "https://openrouter.ai/api/v1")!!
-                .removeSuffix("/chat/completions")
-        }
-        val apiKey = prefs.getString("api_key", "omniroute-local-key").orEmpty().ifBlank { "omniroute-local-key" }
-        val model = prefs.getString("model", "auto/best-coding").orEmpty().ifBlank { "auto/best-coding" }
+        try {
+            val prefs = context.getSharedPreferences("omnicode_keys", Context.MODE_PRIVATE)
+            val useLocalOmniRoute = prefs.getBoolean("use_omniroute", true)
+            val baseUrl = if (useLocalOmniRoute) {
+                "http://127.0.0.1:20128/v1"
+            } else {
+                prefs.getString("custom_endpoint", "https://openrouter.ai/api/v1")!!
+                    .removeSuffix("/chat/completions")
+            }
+            val apiKey = prefs.getString("api_key", "omniroute-local-key").orEmpty().ifBlank { "omniroute-local-key" }
+            val model = prefs.getString("model", "auto/best-coding").orEmpty().ifBlank { "auto/best-coding" }
 
-        val configJson = JSONObject().apply {
-            put("\$schema", "https://opencode.ai/config.json")
-            put("model", "omniroute/$model")
-            put("provider", JSONObject().apply {
-                put("omniroute", JSONObject().apply {
-                    put("npm", "@ai-sdk/openai-compatible")
-                    put("name", "OmniRoute Gateway")
-                    put("options", JSONObject().apply {
-                        put("baseURL", baseUrl)
-                        put("apiKey", apiKey)
-                    })
-                    put("models", JSONObject().apply {
-                        put(model, JSONObject().put("name", model))
+            val configJson = JSONObject().apply {
+                put("\$schema", "https://opencode.ai/config.json")
+                put("model", "omniroute/$model")
+                put("provider", JSONObject().apply {
+                    put("omniroute", JSONObject().apply {
+                        put("npm", "@ai-sdk/openai-compatible")
+                        put("name", "OmniRoute Gateway")
+                        put("options", JSONObject().apply {
+                            put("baseURL", baseUrl)
+                            put("apiKey", apiKey)
+                        })
+                        put("models", JSONObject().apply {
+                            put(model, JSONObject().put("name", model))
+                        })
                     })
                 })
-            })
-        }
+            }
 
-        val openCodeConfigDir = File(rootfsDir, "root/.config/opencode")
-        openCodeConfigDir.mkdirs()
-        File(openCodeConfigDir, "opencode.json").writeText(configJson.toString(2))
-        appendLog("[OpenCode Config] Synced -> Provider: $baseUrl | Model: $model")
+            val openCodeConfigDir = File(rootfsDir, "root/.config/opencode")
+            openCodeConfigDir.mkdirs()
+            File(openCodeConfigDir, "opencode.json").writeText(configJson.toString(2))
+            appendLog("[OpenCode Config] Synced -> Provider: $baseUrl | Model: $model")
+        } catch (e: Exception) {
+            appendLog("[OpenCode Config Error] ${e.message}")
+        }
     }
 
     suspend fun startOmniRoute() = withContext(Dispatchers.IO) {
@@ -235,7 +294,10 @@ class LinuxRuntimeManager(private val context: Context) {
     }
 
     fun stopOmniRoute() {
-        omniRouteProcess?.destroyForcibly()
+        try {
+            omniRouteProcess?.destroyForcibly()
+        } catch (_: Exception) {
+        }
         omniRouteProcess = null
         _isOmniRouteRunning.value = false
         appendLog("[OmniRoute] Stopped.")
@@ -247,7 +309,7 @@ class LinuxRuntimeManager(private val context: Context) {
         appendLog("[OpenCode] Starting OpenCode Server on :4096...")
         runtimeScope.launch {
             try {
-                val cmd = buildProotCommand("cd /workspace && npx opencode serve --port 4096")
+                val cmd = buildProotCommand("npx opencode serve --port 4096")
                 val pb = ProcessBuilder(cmd)
                 setupProotEnv(pb)
                 pb.redirectErrorStream(true)
@@ -262,7 +324,10 @@ class LinuxRuntimeManager(private val context: Context) {
     }
 
     fun stopOpenCodeServer() {
-        openCodeProcess?.destroyForcibly()
+        try {
+            openCodeProcess?.destroyForcibly()
+        } catch (_: Exception) {
+        }
         openCodeProcess = null
         _isOpenCodeRunning.value = false
         appendLog("[OpenCode] Stopped.")
@@ -278,8 +343,11 @@ class LinuxRuntimeManager(private val context: Context) {
             if (!prootBinary.exists() || (!forceRootfs && !_isUbuntuReady.value)) {
                 return@withContext CommandResult(-1, "Ubuntu Runtime is not installed yet. Please install it first.")
             }
+            if (!tmpDir.exists()) tmpDir.mkdirs()
+            if (!workspaceDir.exists()) workspaceDir.mkdirs()
 
-            val cmd = buildProotCommand("cd /workspace && $command")
+            val wrappedCommand = "mkdir -p /root /workspace && cd /workspace && $command"
+            val cmd = buildProotCommand(wrappedCommand)
             val pb = ProcessBuilder(cmd)
             setupProotEnv(pb, extraEnv)
             pb.redirectErrorStream(true)
@@ -302,15 +370,22 @@ class LinuxRuntimeManager(private val context: Context) {
         }
     }
 
+    /**
+     * Builds PRoot command without `-w` (avoiding `can't chdir ...: Function not implemented` on Android 16)
+     * and uses a safe shell entry inside rootfs.
+     */
     private fun buildProotCommand(shellCommand: String): List<String> {
-        val shellPath = if (File(rootfsDir, "bin/bash").exists()) "/bin/bash" else "/bin/sh"
+        val shellPath = when {
+            File(rootfsDir, "bin/sh").exists() && File(rootfsDir, "bin/sh").canExecute() -> "/bin/sh"
+            File(rootfsDir, "bin/bash").exists() && File(rootfsDir, "bin/bash").canExecute() -> "/bin/bash"
+            else -> "/bin/sh"
+        }
         return listOf(
             prootBinary.absolutePath,
             "--kill-on-exit",
             "--link2symlink",
             "-r", rootfsDir.absolutePath,
             "-0",
-            "-w", "/root",
             "-b", "/dev",
             "-b", "/proc",
             "-b", "/sys",
@@ -325,21 +400,30 @@ class LinuxRuntimeManager(private val context: Context) {
         env["PROOT_NO_SECCOMP"] = "1"
         env["PROOT_NO_TMP_DIR"] = "1"
         env["HOME"] = "/root"
+        env["TMPDIR"] = "/tmp"
         env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         env["TERM"] = "xterm-256color"
         env.putAll(extraEnv)
     }
 
+    @Throws(IOException::class)
     private fun downloadFile(url: String, dest: File) {
         val request = Request.Builder().url(url).build()
         client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw IOException("HTTP ${response.code} downloading $url")
-            response.body?.byteStream()?.use { input ->
-                FileOutputStream(dest).use { output -> input.copyTo(output) }
+            if (!response.isSuccessful) {
+                throw IOException("HTTP ${response.code} downloading $url")
+            }
+            val body = response.body ?: throw IOException("Empty response body from $url")
+            dest.parentFile?.mkdirs()
+            body.byteStream().use { input ->
+                FileOutputStream(dest).use { output ->
+                    input.copyTo(output)
+                }
             }
         }
     }
 
+    @Throws(IOException::class)
     private fun extractTarGz(tarGzFile: File, destDir: File) {
         val canonicalDest = destDir.canonicalPath + File.separator
         val symlinks = mutableListOf<Pair<String, String>>()
@@ -362,7 +446,9 @@ class LinuxRuntimeManager(private val context: Context) {
                                     symlinks.add(cleanName to entry.linkName)
                                 } else {
                                     outFile.parentFile?.mkdirs()
-                                    FileOutputStream(outFile).use { fos -> tais.copyTo(fos) }
+                                    FileOutputStream(outFile).use { fos ->
+                                        tais.copyTo(fos)
+                                    }
                                     outFile.setReadable(true, false)
                                     if ((entry.mode and 0b001001001) != 0) {
                                         outFile.setExecutable(true, false)
@@ -376,18 +462,21 @@ class LinuxRuntimeManager(private val context: Context) {
             }
         }
 
-        // Symlink গুলো সেট করা; সিমলিংক কাজ না করলে আসল ফাইল কপি করে বসানো
+        // Materialize symlinks as real files if symlink creation is restricted on Android
         for ((linkRel, target) in symlinks) {
             val linkFile = File(destDir, linkRel)
             linkFile.parentFile?.mkdirs()
-            if (linkFile.exists()) linkFile.delete()
+            if (linkFile.exists()) {
+                linkFile.delete()
+            }
             var created = false
             try {
                 val p = Runtime.getRuntime().exec(arrayOf("ln", "-sf", target, linkFile.absolutePath))
                 if (p.waitFor() == 0 && linkFile.exists()) {
                     created = true
                 }
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+            }
 
             if (!created) {
                 val resolvedTarget = if (target.startsWith("/")) {
@@ -400,18 +489,23 @@ class LinuxRuntimeManager(private val context: Context) {
                         resolvedTarget.copyTo(linkFile, overwrite = true)
                         linkFile.setReadable(true, false)
                         linkFile.setExecutable(resolvedTarget.canExecute(), false)
-                    } catch (_: Exception) {}
+                    } catch (_: Exception) {
+                    }
                 }
             }
         }
     }
 
     private fun streamOutput(process: Process, prefix: String) {
-        BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                appendLog("$prefix $line")
+        try {
+            BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    appendLog("$prefix $line")
+                }
             }
+        } catch (e: Exception) {
+            appendLog("$prefix [Stream Ended] ${e.message}")
         }
     }
 
@@ -429,6 +523,7 @@ class LinuxRuntimeManager(private val context: Context) {
     }
 
     private fun appendLog(msg: String) {
-        _terminalLogs.value = (_terminalLogs.value + "\n" + msg).takeLast(15000)
+        val updated = (_terminalLogs.value + "\n" + msg).takeLast(20000)
+        _terminalLogs.value = updated
     }
 }
